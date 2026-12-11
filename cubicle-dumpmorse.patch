@@ -1,0 +1,123 @@
+# Patch for Cubicle (bitbucket.org/hubwag/cubicle), upstream commit d90fdf5, for use with cocalc.
+# Adds --dumpmorse (write each slab's Morse complex to files) and a Cubicle16 target (uint16 voxels).
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bfe5074..1c570b2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,3 +44,9 @@ add_executable(Cubicle src/main.cpp ${headers})
+ target_link_libraries(Cubicle Threads::Threads)
+ target_link_libraries(Cubicle ${STXXL_LIBRARIES})
+ 
++# Cubicle16: identical to Cubicle, but reads 2-byte voxels (file_elem_type = uint16_t).
++# The internal value type is int64 either way.
++add_executable(Cubicle16 src/main.cpp ${headers})
++target_compile_definitions(Cubicle16 PRIVATE CUBICLE_UINT16)
++target_link_libraries(Cubicle16 Threads::Threads)
++target_link_libraries(Cubicle16 ${STXXL_LIBRARIES})
+diff --git a/include/common.h b/include/common.h
+index 69f7835..b592a61 100644
+--- a/include/common.h
++++ b/include/common.h
+@@ -37,8 +37,12 @@ using cube_id_t = int64_t;
+ const int overlap = 2; // How many slices of voxels overlap between adjacent images.
+ 
+ //using file_elem_type = uint8_t;
++#ifdef CUBICLE_UINT16
++using file_elem_type = uint16_t;   // Cubicle16 target (-DCUBICLE_UINT16): uint16 voxels
++#else
+ using file_elem_type = uint8_t;
+-using function_value_t = int64_t;
++#endif
++using function_value_t = int64_t;  // internal value type -- holds uint16 range either way
+ using matrix_t = blitz::Array<function_value_t, embedding_dim>;
+ using index_t = blitz::TinyVector<int32_t, embedding_dim>;
+ 
+diff --git a/include/cubes.h b/include/cubes.h
+index a57468b..cf17088 100644
+--- a/include/cubes.h
++++ b/include/cubes.h
+@@ -25,6 +25,34 @@
+ #include "euler.h"
+ #include "unmorse.h"
+ #include "image_statistics.h"
++#include <cstdio>
++
++// --dumpmorse sink: write ONE slab's Morse complex (its critical cells + boundary relations)
++// to per-chunk binary files, from which cocalc computes the persistent homology instead of
++// Cubicle's own global reduction. compute_morse_boundaries is templated on the sink and
++// runs single-threaded per chunk, so each chunk task writes its own files (no locking needed).
++//   <file>_morse_<chunk>.cells : records (int32 dim, int64 val, int64 global_id, int64 a)
++//   <file>_morse_<chunk>.rels  : records (int64 coface/critical_id, int64 face_id)
++struct chunk_file_stream {
++  std::FILE *cf, *rf;
++  cube_id_t lyx;                                     // LY*LX of the padded doubled complex: a = id/lyx
++  chunk_file_stream(const std::string &base, cube_id_t lyx_) : lyx(lyx_) {
++    cf = std::fopen((base + ".cells").c_str(), "wb");
++    rf = std::fopen((base + ".rels").c_str(), "wb");
++    if (!cf || !rf) { std::cerr << "dumpmorse: cannot open " << base << ".*\n"; std::exit(1); }
++  }
++  ~chunk_file_stream() { if (cf) std::fclose(cf); if (rf) std::fclose(rf); }
++  // cells: (int32 dim, int64 val, int64 global_id, int64 a)  -- a = doubled-z (for border test)
++  void put_cell(int dim, cube_id_t id, function_value_t fval, size_t /*thread*/) {
++    int32_t d = dim; int64_t v = fval, i = id, a = id / lyx;
++    std::fwrite(&d, sizeof d, 1, cf); std::fwrite(&v, sizeof v, 1, cf);
++    std::fwrite(&i, sizeof i, 1, cf); std::fwrite(&a, sizeof a, 1, cf);
++  }
++  void put_relation(cube_id_t face, cube_id_t coface, size_t /*thread*/) {  // coface=critical, face=its bdry
++    int64_t c = coface, f = face;
++    std::fwrite(&c, sizeof c, 1, rf); std::fwrite(&f, sizeof f, 1, rf);
++  }
++};
+ 
+ void report_matrix_size(const size_t unprocessed_matrix_weight)
+ {
+@@ -116,7 +144,8 @@ int main(int argc, char **argv) {
+     ("e,euler", "Compute the Euler characteristic curve only.")    
+     ("v,verify", "Verify the persistence diagram with Euler characteristic curve")    
+     ("notwist", "Do NOT use the twist-type optimization. Useful only for testing/benchmarking. Will lead to slight performance loss.")    
+-    ("nots", "Do NOT use the topsort algorithm. Uses a heuristic algorithm with possible worse complexity, which may be faster for simple inputs.");
++    ("nots", "Do NOT use the topsort algorithm. Uses a heuristic algorithm with possible worse complexity, which may be faster for simple inputs.")
++    ("dumpmorse", "Dump per-slab Morse complexes to <file>_morse_<chunk>.{cells,rels} and skip the global reduction (input for cocalc).");
+ 
+   try
+   {
+@@ -137,6 +166,7 @@ int main(int argc, char **argv) {
+   size_t num_chunks = opts["c"].as<size_t>();  
+   bool use_twist = !opts["notwist"].as<bool>();  
+   const bool use_topsort = !opts["nots"].as<bool>();
++  const bool dumpmorse = opts["dumpmorse"].as<bool>();
+   size_t num_threads = opts["p"].as<size_t>();
+ 
+   freopen("cubicle_log.txt", "wt", stdout);
+@@ -235,7 +265,13 @@ int main(int argc, char **argv) {
+         Stopwatch st_data;
+         matrix_t m = from_stream(filename, input_sz, slice_sz, current_chunk, num_chunks);
+         std::cout << "Read file in:" << st_data.lap() << std::endl;
+-        compute_morse_boundaries(m, mgr, mgr_upper, mgr_lower, bdry, use_twist, current_chunk, num_chunks, use_topsort, t);
++        if (dumpmorse) {                                  // per-slab Morse complex -> own files
++          const cube_id_t lyx = (cube_id_t)(2*slice_sz[1]+5) * (2*slice_sz[2]+5);  // padded doubled LY*LX
++          chunk_file_stream cfs(filename + "_morse_" + std::to_string(current_chunk), lyx);
++          compute_morse_boundaries(m, mgr, mgr_upper, mgr_lower, &cfs, use_twist, current_chunk, num_chunks, use_topsort, t);
++        } else {
++          compute_morse_boundaries(m, mgr, mgr_upper, mgr_lower, bdry, use_twist, current_chunk, num_chunks, use_topsort, t);
++        }
+         auto time = st_data.lap();
+         size_t rem = (num_chunks - current_chunk);
+         
+@@ -283,9 +319,15 @@ int main(int argc, char **argv) {
+   std::cerr << "PREPROCESSING took " << sw_without_preproc.lap() << " seconds\n" << std::endl;
+   std::cout << "total boundary matrix weights: "
+     << total_nonzeros_in_matrix * 8 / 1'000'000.0 << " MB " << std::endl;
++  if (dumpmorse) {                                   // skip the global reduction: cocalc takes over
++    std::cerr << "dumpmorse: wrote per-slab Morse complexes to " << filename
++              << "_morse_<chunk>.{cells,rels}; skipping global reduction." << std::endl;
++    std::cerr << "ALL DONE (dump), TOTAL TIME: " << sw_total.lap() << " seconds" << std::endl;
++    return 0;
++  }
+   std::cerr << "Will now consolidate the boundary matrix and compute persistence" << std::endl;
+ 
+-  const persistence_diagram_t p = output_boundary_stream.compute_persistence(filename);  
++  const persistence_diagram_t p = output_boundary_stream.compute_persistence(filename);
+ 
+   std::cout << "Merging on disk + persistence  took "
+     << sw_without_preproc.lap() << " seconds " << std::endl;
