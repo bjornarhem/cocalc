@@ -92,13 +92,16 @@ cubicle/build/Cubicle -f volume.raw -s "Z Y X" -p 8 --dumpmorse
 - Use `cubicle/build/Cubicle16` for `uint16` volumes.
 - This writes `volume.raw_morse_<i>.cells` and `.rels` (one pair per slab)
   next to the input file. For volumes with billions of voxels these can take
-  tens of GB.
+  tens of GB. When every slab is written, it also writes
+  `volume.raw_morse_info.txt` with the slab layout (`Z Y X slab_height
+  num_slabs`), which cocalc needs.
 - Always pass `-s` explicitly, slowest axis first (`Z Y X`). Cubicle can also
   read the size from the filename, but in the order it is written, and Open
   SciVis names are written `W×H×D`, which is the wrong order for non-cubic volumes.
 - `-c <n>` sets the approximate number of slabs: Cubicle makes them ⌊Z/n⌋
-  slices thick, so there can be a few more than `n`. By default they are 4
-  slices thick.
+  slices thick (at least 2), so there can be a few more than `n`. By default
+  `n` is ⌊Z/4⌋, so slabs are at least 4 slices thick. For `Z < 4` that makes
+  `n` zero and Cubicle crashes, so pass `-c 1`.
 - Cubicle leaves scratch and log files (`stxxl_disk.tmp`, `stxxl.log`,
   `stxxl.errlog`, `cubicle_log.txt`, `configs_3.txt`) in the current
   directory, so run it from a directory with free disk space.
@@ -111,7 +114,10 @@ COCALC_CUBICLE=volume.raw OMP_NUM_THREADS=8 ./cocalc volume.raw Z Y X 4 > pairs.
 
 - `COCALC_CUBICLE` is the same path you passed to Cubicle's `-f`.
 - In this mode the raw file and `h` are not read, since the slabs come from
-  Cubicle, but all five arguments must still be given.
+  Cubicle, but all five arguments must still be given. `Z Y X` must match
+  the size Cubicle was given.
+- cocalc reads the slab layout from `volume.raw_morse_info.txt`. Dumps made
+  by an older version of the patch don't have that file: run Cubicle again.
 - Values come from Cubicle, so `COCALC_U16` is not needed. This mode is
   sublevel only, and `-s` has no effect.
 
@@ -121,9 +127,9 @@ COCALC_CUBICLE=volume.raw OMP_NUM_THREADS=8 ./cocalc volume.raw Z Y X 4 > pairs.
 
 The patch applies to upstream Cubicle commit `d90fdf5` and adds:
 
-- `--dumpmorse`: write each slab's Morse complex to files and skip Cubicle's
-  own persistence computation. Without this flag, the patched Cubicle behaves
-  like upstream.
+- `--dumpmorse`: write each slab's Morse complex, and the slab layout, to files
+  and skip Cubicle's own persistence computation. Without this flag, the
+  patched Cubicle behaves like upstream.
 - a `Cubicle16` build target: identical to `Cubicle`, but reads `uint16` voxels.
 
 From the root of this repository:

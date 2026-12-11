@@ -1,7 +1,7 @@
 # Patch for Cubicle (bitbucket.org/hubwag/cubicle), upstream commit d90fdf5, for use with cocalc.
 # Adds --dumpmorse (write each slab's Morse complex to files) and a Cubicle16 target (uint16 voxels).
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index bfe5074..1c570b2 100644
+index bfe5074..8626bb3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -44,3 +44,9 @@ add_executable(Cubicle src/main.cpp ${headers})
@@ -15,7 +15,7 @@ index bfe5074..1c570b2 100644
 +target_link_libraries(Cubicle16 Threads::Threads)
 +target_link_libraries(Cubicle16 ${STXXL_LIBRARIES})
 diff --git a/include/common.h b/include/common.h
-index 69f7835..b592a61 100644
+index 69f7835..934bb81 100644
 --- a/include/common.h
 +++ b/include/common.h
 @@ -37,8 +37,12 @@ using cube_id_t = int64_t;
@@ -33,10 +33,10 @@ index 69f7835..b592a61 100644
  using index_t = blitz::TinyVector<int32_t, embedding_dim>;
  
 diff --git a/include/cubes.h b/include/cubes.h
-index a57468b..cf17088 100644
+index a57468b..615aa70 100644
 --- a/include/cubes.h
 +++ b/include/cubes.h
-@@ -25,6 +25,34 @@
+@@ -25,6 +25,35 @@
  #include "euler.h"
  #include "unmorse.h"
  #include "image_statistics.h"
@@ -48,6 +48,7 @@ index a57468b..cf17088 100644
 +// runs single-threaded per chunk, so each chunk task writes its own files (no locking needed).
 +//   <file>_morse_<chunk>.cells : records (int32 dim, int64 val, int64 global_id, int64 a)
 +//   <file>_morse_<chunk>.rels  : records (int64 coface/critical_id, int64 face_id)
++//   <file>_morse_info.txt      : "Z Y X slab_height num_slabs", written last
 +struct chunk_file_stream {
 +  std::FILE *cf, *rf;
 +  cube_id_t lyx;                                     // LY*LX of the padded doubled complex: a = id/lyx
@@ -71,7 +72,7 @@ index a57468b..cf17088 100644
  
  void report_matrix_size(const size_t unprocessed_matrix_weight)
  {
-@@ -116,7 +144,8 @@ int main(int argc, char **argv) {
+@@ -116,7 +145,8 @@ int main(int argc, char **argv) {
      ("e,euler", "Compute the Euler characteristic curve only.")    
      ("v,verify", "Verify the persistence diagram with Euler characteristic curve")    
      ("notwist", "Do NOT use the twist-type optimization. Useful only for testing/benchmarking. Will lead to slight performance loss.")    
@@ -81,7 +82,7 @@ index a57468b..cf17088 100644
  
    try
    {
-@@ -137,6 +166,7 @@ int main(int argc, char **argv) {
+@@ -137,6 +167,7 @@ int main(int argc, char **argv) {
    size_t num_chunks = opts["c"].as<size_t>();  
    bool use_twist = !opts["notwist"].as<bool>();  
    const bool use_topsort = !opts["nots"].as<bool>();
@@ -89,7 +90,16 @@ index a57468b..cf17088 100644
    size_t num_threads = opts["p"].as<size_t>();
  
    freopen("cubicle_log.txt", "wt", stdout);
-@@ -235,7 +265,13 @@ int main(int argc, char **argv) {
+@@ -157,6 +188,8 @@ int main(int argc, char **argv) {
+ 
+   index_t slice_sz = input_sz;
+   slice_sz[0] = chunk_height;
++  const std::string dump_info = filename + "_morse_info.txt";
++  if (dumpmorse) std::remove(dump_info.c_str());     // written again once every slab is dumped
+ 
+   std::cout << "We want to do: " << num_chunks << " slices of  " << slice_sz
+     << " with " << sep(num_voxels(slice_sz)) << " voxels each" << std::endl
+@@ -235,7 +268,13 @@ int main(int argc, char **argv) {
          Stopwatch st_data;
          matrix_t m = from_stream(filename, input_sz, slice_sz, current_chunk, num_chunks);
          std::cout << "Read file in:" << st_data.lap() << std::endl;
@@ -104,11 +114,18 @@ index a57468b..cf17088 100644
          auto time = st_data.lap();
          size_t rem = (num_chunks - current_chunk);
          
-@@ -283,9 +319,15 @@ int main(int argc, char **argv) {
+@@ -283,9 +322,22 @@ int main(int argc, char **argv) {
    std::cerr << "PREPROCESSING took " << sw_without_preproc.lap() << " seconds\n" << std::endl;
    std::cout << "total boundary matrix weights: "
      << total_nonzeros_in_matrix * 8 / 1'000'000.0 << " MB " << std::endl;
 +  if (dumpmorse) {                                   // skip the global reduction: cocalc takes over
++    // the slab layout, for cocalc: "Z Y X slab_height num_slabs" (slab i is slices
++    // [i*slab_height, min(Z, (i+1)*slab_height)) along the slowest axis)
++    std::FILE* inf = std::fopen(dump_info.c_str(), "w");
++    if (!inf) { std::cerr << "dumpmorse: cannot write " << dump_info << "\n"; std::exit(1); }
++    std::fprintf(inf, "%d %d %d %zu %zu\n", (int)input_sz[0], (int)input_sz[1], (int)input_sz[2],
++                 chunk_height, num_chunks);
++    std::fclose(inf);
 +    std::cerr << "dumpmorse: wrote per-slab Morse complexes to " << filename
 +              << "_morse_<chunk>.{cells,rels}; skipping global reduction." << std::endl;
 +    std::cerr << "ALL DONE (dump), TOTAL TIME: " << sw_total.lap() << " seconds" << std::endl;

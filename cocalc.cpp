@@ -554,17 +554,29 @@ int main(int argc, char** argv) {
     double t_slabs = now_s();
     if (cubicle) {
         const std::string pre = cubicle;
-        int nc = 0;                                        // number of slabs = number of files
-        for (;; ++nc) { FILE* t = fopen((pre+"_morse_"+std::to_string(nc)+".cells").c_str(),"rb");
-            if (!t) break;
-            fclose(t); }
-        if (nc == 0) { fprintf(stderr, "cocalc: no %s_morse_*.cells files (run Cubicle with --dumpmorse first)\n", cubicle); return 1; }
+        // Slab layout, written by Cubicle after the last slab: "Z Y X slab_height num_slabs".
+        // Slab c is slices [c*ch, min(Z, (c+1)*ch)). It cannot be read off the cells: a slab
+        // need not list any cell on its top plane, or any cell at all.
+        const std::string info = pre + "_morse_info.txt";
+        int iz = 0, iy = 0, ix = 0, ch = 0, nc = 0;
+        { FILE* t = fopen(info.c_str(), "r");
+          if (!t) { fprintf(stderr, "cocalc: no %s (run the patched Cubicle with --dumpmorse "
+                            "first, and let it finish)\n", info.c_str()); return 1; }
+          const int got = fscanf(t, "%d %d %d %d %d", &iz, &iy, &ix, &ch, &nc);
+          fclose(t);
+          if (got != 5 || ch <= 0 || nc <= 0 || (long)(nc-1)*ch >= iz || (long)nc*ch < iz) {
+              fprintf(stderr, "cocalc: cannot read the slab layout in %s\n", info.c_str()); return 1; } }
+        if (iz != Z || iy != Y || ix != X) {
+            fprintf(stderr, "cocalc: %s is for Z Y X = %d %d %d, not %d %d %d\n",
+                    info.c_str(), iz, iy, ix, Z, Y, X); return 1; }
+        for (int c = 0; c < nc; ++c)                       // check every slab's files up front
+            for (const char* ext : {".cells", ".rels"}) {
+                const std::string fn = pre + "_morse_" + std::to_string(c) + ext;
+                FILE* t = fopen(fn.c_str(), "rb");
+                if (!t) { fprintf(stderr, "cocalc: cannot open %s\n", fn.c_str()); return 1; }
+                fclose(t);
+            }
         const long lyx = (long)(2*Y+5)*(2*X+5), lx = (2*X+5);   // Cubicle's padded doubled grid
-        long maxa = 0;                                     // slab height, from slab 0's top plane
-        { FILE* t = fopen((pre+"_morse_0.cells").c_str(),"rb"); int32_t d; int64_t v,i,a;
-          while (fread(&d,4,1,t)==1){ if(fread(&v,8,1,t)!=1||fread(&i,8,1,t)!=1||fread(&a,8,1,t)!=1)break; if(a>maxa)maxa=a; }
-          fclose(t); }
-        const int ch = (int)((maxa - 6) / 2);
         pieces.resize(nc);
         #pragma omp parallel
         { vector<Pair> lbars;
